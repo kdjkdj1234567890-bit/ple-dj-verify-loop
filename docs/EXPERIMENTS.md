@@ -72,7 +72,7 @@ input file or token is committed here). What they say, measured:
 |---|---|
 | Tasks | 29 (rubric 14, checks 12, checks-judge 3) |
 | Export roots | `/filesystem` + `/app/output` + `/app/tools/.apps_data` + `/logs/agent` for the 14 rubric tasks; a specific `output/submission.zip` or `output/solution.py` for the checks tasks; `/app/files` for two rubric tasks |
-| Tasks whose required deliverable (per the instruction) lands **inside** an export root | **27/29** |
+| Tasks with a required deliverable **inside** an export root | **29/29** with the disk-mirror rule, **28/29** on the instruction alone |
 | Tasks whose export is only a **script** | 3 (`data-hall-mep-routing`, `-offset`, `data-center-site-model`) |
 | Tasks that demand an application write (document store, case tracking) | 4 |
 | Tasks whose deliverable is a `.docx` | 12 |
