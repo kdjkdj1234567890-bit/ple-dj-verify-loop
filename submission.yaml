@@ -1,0 +1,10 @@
+# Copyright 2026 Google LLC
+# Licensed under the Apache License, Version 2.0 (the "License");
+
+name: dj-verify-loop
+model_api: google-cloud/gemini-3.8-flash
+install: >-
+  npm ci --prefix {src} --no-fund --no-audit
+  && uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
