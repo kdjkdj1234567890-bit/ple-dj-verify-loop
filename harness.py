@@ -12,22 +12,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pi coding agent harness (`@earendil-works/pi-coding-agent`).
+"""dj-verify-loop: Pi with a deliverable contract and a verifier in the loop.
 
-Runs one headless Pi session per task. Pi runs in the serve container while the
-task's files live in the task container. `task-tools.ts` replaces Pi's built-in
-`read`, `write`, `edit`, and `bash` tools with versions that operate on the task
-container through `taskbridge.Relay`, and the task's MCP servers are proxied
-through the same relay. Pi's agent loop handles model calls, tool execution,
-retries, and conversation compaction, returning its last response as the final
-message.
+`@earendil-works/pi-coding-agent` runs headless against the task container, as in
+the official sample. This entry adds a deterministic wrapper around it, because
+the failures that cost the sample its dev-set points were not model failures but
+run-shape failures:
 
-The model is configured from the environment variables set by the evaluator in
-`models.json` for each task. Claude and Gemini models use their native APIs
-under Pi's built-in provider names (`anthropic` and `google`) so Pi's catalog
-supplies their limits, thinking support, and image input capabilities. Any other
-model uses the OpenAI-compatible `MODEL_BASE_URL` and `MODEL_API_KEY` under a
-custom `model` provider with `UNKNOWN_MODEL` limits.
+* `foundation-strategy` and `solar-witness-test-package` spent the whole six-hour
+  budget exploring and ended with **no file at the graded path** (0.0).
+* `data-hall-mep-routing` and `data-hall-mep-routing-offset` wrote the generator
+  script but never left the artifact it must produce (`output/model.ifc`), so the
+  grader had nothing to read (0.0).
+
+So each task now runs as up to two agent rounds with a machine check between
+them (`djverify`):
+
+1. **Contract first.** The instruction is parsed for the paths the grader reads;
+   the directories are created and the contract, the budget milestones and the
+   "never end with an empty required path" rule are put in the prompt.
+2. **Round 1** gets most of the budget. Before it ends it must have a complete
+   first deliverable on disk.
+3. **Verify.** A stdlib checker is written into the task container and run: file
+   exists, opens in its format (zip/docx/xlsx, IFC STEP, JSON, CSV, Python), is
+   not placeholder text, and -- for a script deliverable -- the script is run and
+   the artifact it must produce is checked.
+4. **Round 2 (repair)** runs only when the check failed or round 1 stopped well
+   before its budget. It gets the verifier output, the agent's own progress log
+   and the remaining time, and it is self-contained (fresh context).
+5. Deliverables are snapshotted before round 2 and restored if that round makes
+   a previously valid file invalid.
+6. The final message carries the harness-verified status of every deliverable.
+
+Everything here is deterministic and content-agnostic: the verifier checks the
+shape and integrity of what the agent produced, never the engineering answer.
 """
 
 from __future__ import annotations
@@ -39,18 +57,22 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Any
 
+import djverify
 import taskbridge
 
 HERE = pathlib.Path(__file__).resolve().parent
 # npm ci, from package-lock.json
 PI = shutil.which("pi") or str(HERE / "node_modules" / ".bin" / "pi")
 # pi's --thinking level: off, minimal, low, medium, high, xhigh or max
-THINKING = "max"
+THINKING = os.environ.get("DJV_THINKING", "max")
 # stop pi this long before the deadline (less on short tasks) so its answer
 # arrives
 STOP_BEFORE_SEC = 90
+# the per-round margin run_process keeps inside a round
+ROUND_MARGIN_SEC = 15
 CATALOG_TIMEOUT_SEC = 30
 # Request features the Google Cloud route for Claude refuses. pi leaves them
 # out, and the Anthropic API works without them too.
@@ -67,9 +89,14 @@ NOTE = (
     " container, whose working directory is {workdir}; it has no internet"
     " access. Read the whole instruction and the files it points to, put every"
     " deliverable exactly where and in the format the instruction asks, and"
-    " check what you wrote. When you are done, reply with a short summary of"
-    " what you delivered and where."
+    " check what you wrote. The files at the graded paths, not your description"
+    " of them, are what is scored: never end a run with a required path empty."
+    " Keep .ple/PROGRESS.md current -- it is the only state a later round sees."
+    " When you are done, reply with a short summary of what you delivered and"
+    " where."
 )
+# Set DJV_ROUNDS=1 to run the single-round baseline (for ablations).
+ROUNDS = int(os.environ.get("DJV_ROUNDS", "2") or 2)
 
 
 def provider() -> tuple[str, dict[str, Any]]:
@@ -223,33 +250,131 @@ class Run:
       await self.on_event(event)
 
 
-async def solve(session: taskbridge.Session) -> str:
-  """Runs Pi on a single task and returns the final response.
+class RoundSession:
+  """A `Session` proxy whose time budget is one round, for `run_process`.
 
-  Creates an isolated temporary agent home, configures tools and MCP servers to
-  communicate through `taskbridge.Relay`, and feeds the task instruction on
-  standard input.
+  `taskbridge.run_process` stops a subprocess `stop_before_sec` before the
+  session's deadline. Handing it this proxy makes that deadline the end of the
+  round instead of the end of the task, so a round can be capped without
+  touching the protocol code.
+  """
+
+  def __init__(self, session: taskbridge.Session, seconds: float):
+    self.session, self._seconds, self._start = session, seconds, time.monotonic()
+
+  def time_left(self) -> float:
+    return max(self._seconds - (time.monotonic() - self._start), 0.0)
+
+  async def log(self, text: str) -> None:
+    await self.session.log(text)
+
+
+async def agent_round(
+    label: str,
+    prompt: str,
+    seconds: float | None,
+    *,
+    agent_dir: pathlib.Path,
+    work: pathlib.Path,
+    env: dict[str, str],
+    name: str,
+    model: str,
+    session: taskbridge.Session,
+) -> tuple[Run, bool, float]:
+  """Runs one Pi round against the task container.
+
+  Args:
+    label: Round name used in the task log.
+    prompt: The complete prompt for this round.
+    seconds: Hard cap for this round, or `None` for the rest of the task.
+    agent_dir: Pi's configuration directory.
+    work: Working directory for this round's Pi process.
+    env: Environment for the subprocess.
+    name: Provider name.
+    model: Model name.
+    session: Active task session.
+
+  Returns:
+    A tuple of `(run, stopped_by_time, seconds_used)`.
+  """
+  argv = [
+      PI,
+      "--print",
+      "--mode",
+      "json",
+      "--no-session",
+      "-nc",
+      "-ns",
+      "-np",
+      "-na",
+      "-e",
+      str(HERE / "task-tools.ts"),
+      "--provider",
+      name,
+      "--model",
+      model,
+      "--thinking",
+      THINKING,
+      "--append-system-prompt",
+      NOTE.format(workdir=session.workdir),
+  ]
+  run = Run(session, model)
+  began = time.monotonic()
+  if seconds is None:
+    budget_session: Any = session
+    margin = STOP_BEFORE_SEC
+  else:
+    # Keep a small margin inside the round so the last model answer can land.
+    usable = max(seconds - ROUND_MARGIN_SEC, 15.0)
+    budget_session = RoundSession(session, usable)
+    margin = ROUND_MARGIN_SEC
+  await session.log(
+      f"dj: {label} starts"
+      + (f" with a {int(seconds // 60)} min cap" if seconds else " (rest of task)")
+  )
+  done = await taskbridge.run_process(
+      argv,
+      budget_session,
+      env=env,
+      cwd=str(work),
+      on_line=run.on_line,
+      stdin=prompt.encode(),
+      stop_before_sec=margin,
+      log_prefix=f"pi[{label}]: ",
+  )
+  used = time.monotonic() - began
+  await session.log(
+      f"dj: {label} ended after {int(used)} s"
+      f" (exit {done.code}{', stopped by the round cap' if done.stopped else ''}),"
+      f" {run.replies} assistant replies"
+  )
+  return run, done.stopped, used
+
+
+async def solve(session: taskbridge.Session) -> str:
+  """Runs the contract, the agent round(s) and the verifier for one task.
 
   Args:
     session: Active task session.
 
   Returns:
-    The final message produced by Pi.
-
-  Raises:
-    RuntimeError: If Pi exits before the model produces any assistant reply.
+    The final message, with the harness-verified deliverable status appended.
   """
+  contract = djverify.contract(session.instruction, session.workdir)
+  budget = djverify.Budget(session.time_left(), time.monotonic())
+  await session.log("dj: " + contract.prompt_lines().replace("\n", " | ")[:1500])
+  try:
+    await djverify.prepare(session, contract)
+  except Exception as e:  # never let the wrapper stop the task
+    await session.log(f"dj: prepare failed: {e}")
+
   with tempfile.TemporaryDirectory(
       prefix="pi-",
       dir=os.environ.get("HOME") or None,
       ignore_cleanup_errors=True,
   ) as scratch:
-    agent_dir, work = (
-        pathlib.Path(scratch) / "agent",
-        pathlib.Path(scratch) / "work",
-    )
+    agent_dir = pathlib.Path(scratch) / "agent"
     agent_dir.mkdir()
-    work.mkdir()
     async with taskbridge.Relay(session) as relay:
       env = relay.env()
       env.update(
@@ -263,41 +388,60 @@ async def solve(session: taskbridge.Session) -> str:
       name, model = await asyncio.to_thread(
           configure, agent_dir, relay, session, env
       )
-      argv = [
-          PI,
-          "--print",
-          "--mode",
-          "json",
-          "--no-session",
-          "-nc",
-          "-ns",
-          "-np",
-          "-na",
-          "-e",
-          str(HERE / "task-tools.ts"),
-          "--provider",
-          name,
-          "--model",
-          model,
-          "--thinking",
-          THINKING,
-          "--append-system-prompt",
-          NOTE.format(workdir=session.workdir),
-      ]
-      run = Run(session, model)
-      done = await taskbridge.run_process(
-          argv,
-          session,
+
+      def round_work(label: str) -> pathlib.Path:
+        path = pathlib.Path(scratch) / f"work-{label}"
+        path.mkdir()
+        return path
+
+      first_seconds = budget.round1_seconds(session.time_left())
+      run1, stopped1, used1 = await agent_round(
+          "round1",
+          djverify.round1_prompt(session.instruction, contract, budget),
+          first_seconds,
+          agent_dir=agent_dir,
+          work=round_work("r1"),
           env=env,
-          cwd=str(work),
-          on_line=run.on_line,
-          stdin=session.instruction.encode(),
-          stop_before_sec=STOP_BEFORE_SEC,
-          log_prefix="pi: ",
+          name=name,
+          model=model,
+          session=session,
       )
-  if not run.replies:
-    raise RuntimeError(
-        f"pi exited with {done.code} before the model answered:"
-        f" {done.stderr[-2000:]}"
-    )
-  return session.final_message or "(pi stopped without a final message)"
+      if not run1.replies and not session.final_message:
+        await session.log("dj: round1 produced no assistant reply; continuing to verify")
+
+      report = await djverify.verify(session, contract, label="after-round1")
+      await session.log("dj: verify after-round1 | " + djverify.summarize(report).replace("\n", " | ")[:1500])
+
+      final_report = report
+      if ROUNDS > 1 and budget.want_repair(
+          report, used_ratio=used1 / first_seconds if first_seconds else 1.0
+      ):
+        try:
+          keep = await djverify.snapshot(session, contract)
+          progress = await djverify.notes(session, contract)
+          second_seconds = budget.round2_seconds(session.time_left())
+          await agent_round(
+              "round2",
+              djverify.repair_prompt(session.instruction, contract, budget, report, progress),
+              second_seconds,
+              agent_dir=agent_dir,
+              work=round_work("r2"),
+              env=env,
+              name=name,
+              model=model,
+              session=session,
+          )
+          after = await djverify.verify(session, contract, label="after-round2")
+          restored = await djverify.restore(session, contract, keep, report, after)
+          if restored:
+            await session.log(
+                "dj: restored deliverable(s) that round2 broke: " + ", ".join(restored))
+            after = await djverify.verify(session, contract, label="after-restore")
+          final_report = after
+          await session.log(
+              "dj: verify after-round2 | "
+              + djverify.summarize(after).replace("\n", " | ")[:1500])
+        except Exception as e:  # keep the round-1 result and its message
+          await session.log(f"dj: repair round failed: {type(e).__name__}: {e}")
+
+  return djverify.final_summary(session.final_message, contract, final_report)

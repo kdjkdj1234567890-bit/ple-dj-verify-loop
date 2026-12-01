@@ -1,29 +1,90 @@
-# Submission template: Pi on Claude Opus 5.5
+# dj-verify-loop — a coding-agent harness with a verifier in the loop
 
-A working entry for the Physical-Engineering’s Last Exam harness competition: the [Pi](https://github.com/badlogic/pi-mono) coding agent calling `google-cloud/claude-opus-5-5`.
+Entry for the **Google – Agent Harness on Physical-Engineering's Last Exam** competition
+(Kaggle, $400k, closes 2027-01-06 08:59 KST). This repository is the whole submission: the
+harness (`submission.yaml`, `serve.py`, `harness.py`, `djverify.py`), its offline tests, and
+the dev-set `artifacts/` the portal grades.
 
-## Use it
+## What this harness is
 
-1. Click **Use this template**. Public works. Make it private if you add a `.env` with API keys or want to keep your code to yourself, and install the [PLE-submission](https://github.com/apps/ple-submission) app on it.
-2. Clone it next to the competition repository and set `name` in `submission.yaml`.
-3. From the competition repository, check the entry and run the dev set (a `google-cloud` model needs a local proxy, see `docs/models.md`):
-   ```bash
-   uv run python -m kit check ../your-repo
-   uv run python eval/run.py ../your-repo     # writes artifacts/
-   ```
-4. Commit everything, `artifacts/` included, push, and submit the commit on the competition site.
+The agent is [Pi](https://github.com/badlogic/pi-mono) (`@earendil-works/pi-coding-agent`) running
+headless with its `read`/`write`/`edit`/`bash` tools redirected into the task container through
+the competition protocol, exactly as in the official sample. `dj-verify-loop` wraps it in a
+deterministic shell that fixes the failures the sample hits on the dev set:
 
-`artifacts/` already holds a dev-set run of Pi on Claude Opus 5.5 over all 29 dev tasks, so the template can be submitted unchanged. Once you change anything, `name` included, step 3 replaces it with your harness's run.
+| Dev task (sample, Claude Opus 5.5 baseline) | Reward | What actually happened |
+|---|---|---|
+| `foundation-strategy` | 0.0 | 73 steps, then killed at the deadline with **no file** at the graded path |
+| `solar-witness-test-package` | 0.0 | 22 steps spent probing an application API; **nothing filed** |
+| `data-hall-mep-routing` | 0.0 | wrote `output/solution.py`, never left `output/model.ifc` |
+| `data-hall-mep-routing-offset` | 0.0 | same: generator script on disk, artifact missing |
 
-## Files
+None of those four is a knowledge failure. Each run ends with the graded surface empty: no
+file, a script that was never executed, or an application write that never happened. So the
+harness does what a careful engineer does around a strong but over-eager assistant:
+
+1. **Contract before generation.** `djverify.contract()` parses the instruction and extracts
+   every path the grader reads — absolute paths, `output/...` paths, `save it as X.docx`,
+   `named Y.pdf`, deliverable folders (`output/`), and artifacts a script must produce
+   (`output/model.ifc` next to `output/solution.py`). Required vs optional is decided from the
+   sentence ("optional side file" and "its absence is not a gate failure" stay optional), and
+   paths filed in a task application (document store, case tracking) are marked external
+   instead of being looked for on disk. On the 29 dev instructions this finds a required
+   deliverable for **29/29** tasks (measured, see `tests/`).
+2. **Budget milestones in the prompt.** The task's `limits.agent_timeout_sec` becomes a plan:
+   read by 10%, a *complete* first deliverable by 15%, improve in place to 55%, verify to 85%,
+   final check to the end. "A rough complete deliverable always beats a better plan" is stated
+   as a rule, and `.ple/PROGRESS.md` is the durable memory for the next round.
+3. **A verifier between rounds.** After round 1 a stdlib-only checker is written into the task
+   container and run over the contract: existence, non-empty, opens in its format (zip/OOXML,
+   STEP/IFC, JSON, CSV, Python AST, PDF magic), placeholder text, symlinks, and — for a
+   generator script — the script is executed and its output re-checked.
+4. **A repair round, only when it earns its cost.** If a required deliverable failed, or round
+   1 finished far below its time budget, a second self-contained round gets the verifier
+   verdict, the progress log and the remaining time. Valid deliverables are snapshotted first
+   and restored if the repair round makes one worse.
+5. **Honest final message.** The last message carries the harness-verified state of every
+   deliverable, so a partial run reads as a partial run.
+
+Nothing in the wrapper knows the engineering answer: it checks the *shape* and *integrity* of
+what the agent produced and forces the run to end with a valid file on disk.
+
+## Layout
 
 | File | Purpose |
 |---|---|
-| `submission.yaml` | The model, and the install and start commands |
-| `serve.py` | The WebSocket endpoint: hands each task to `harness.solve` |
-| `harness.py` | Runs Pi on each task. Edit `NOTE` (prompt), `THINKING`, or `UNKNOWN_MODEL` (limits for a model Pi doesn't know) |
-| `task-tools.ts` | Points Pi's `read`, `write`, `edit` and `bash` tools at the task container |
-| `taskbridge.py` | The competition protocol |
-| `package.json`, `package-lock.json` | Pi 1.1.0 and every package it uses, pinned. To upgrade, edit `package.json`, run `npm install --package-lock-only`, commit both |
-| `artifacts/` | The dev-set artifacts the portal grades, one folder per dev task |
-| `AGENTS.md` | The full rules, for a coding agent working on your entry |
+| `submission.yaml` | entry name, `model_api`, install and serve commands |
+| `serve.py` | WebSocket endpoint: hands each task to `harness.solve` |
+| `harness.py` | two-round orchestration, budget, snapshots, final message |
+| `djverify.py` | contract extraction, in-container checker, prompts, budget |
+| `task-tools.ts`, `taskbridge.py` | Pi tool bridge and the competition protocol (unchanged) |
+| `tests/test_djverify.py` | 12 offline tests: contract parsing, checker verdicts, restore |
+| `docs/EXPERIMENTS.md` | baseline failure analysis and the measurements behind the design |
+| `artifacts/` | dev-set artifacts (regenerated by `eval/run.py`) |
+
+## Run it
+
+```bash
+uv run python -m kit validate  ../ple-dj-verify-loop      # submission.yaml only, no Docker
+uv run python -m kit check     ../ple-dj-verify-loop      # full local check (Docker + model proxy)
+uv run python eval/run.py      ../ple-dj-verify-loop --env-file local.env --tasks <ids>
+python3 -m unittest discover -s tests -v                  # the harness' own tests
+```
+
+Knobs (environment, optional): `DJV_ROUNDS=1` runs the single-round baseline for ablations,
+`DJV_THINKING=max|high|low` forwards Pi's thinking level.
+
+## Results so far
+
+* `python -m kit validate`: **ok** (see `docs/EXPERIMENTS.md` for the exact output).
+* Contract coverage over the 29 dev instructions: **29/29** tasks yield at least one required
+  deliverable; the four 0.0 tasks resolve to `output/submission.zip`, `output/model.ifc` +
+  `output/solution.py`, and a document-store filing (`external`), respectively.
+* Offline tests: **12/12** pass.
+* Dev-set artifacts in `artifacts/` are the **sample's** Opus 5.5 run and must be regenerated
+  with this harness on a Docker host before the final submit; `eval/run.py` writes them.
+
+## Licence
+
+Apache-2.0 (`LICENSE`). Portions (`harness.py` base, `task-tools.ts`, `taskbridge.py`,
+`AGENTS.md`) are the official submission template © 2026 Google LLC.
