@@ -5,3 +5,8 @@ __pycache__/
 *.pyc
 runs/
 node_modules/
+
+# The PLE dev set is gated (CC-BY-4.0, HF terms): never commit or republish it.
+dataset/
+local.env
+*.parquet

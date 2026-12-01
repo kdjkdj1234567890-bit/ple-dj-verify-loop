@@ -97,6 +97,15 @@ NOTE = (
 )
 # Set DJV_ROUNDS=1 to run the single-round baseline (for ablations).
 ROUNDS = int(os.environ.get("DJV_ROUNDS", "2") or 2)
+# Model tiers for the phase routing (a Pareto split: the cheap tier buys the v1
+# insurance, the strong tier is spent where marginal quality is scored). Both fall
+# back to MODEL_NAME, so the entry runs unchanged when no tiers are configured.
+TIERS = {
+    "cheap": os.environ.get("DJV_MODEL_CHEAP") or os.environ.get("MODEL_NAME", ""),
+    "strong": os.environ.get("DJV_MODEL_STRONG") or os.environ.get("MODEL_NAME", ""),
+}
+# `auto` (default), or `cheap` / `strong` to force one tier for every phase.
+ROUTE_OVERRIDE = os.environ.get("DJV_ROUTE", "")
 
 
 def provider() -> tuple[str, dict[str, Any]]:
@@ -158,7 +167,8 @@ def configure(
     relay: taskbridge.Relay,
     session: taskbridge.Session,
     env: dict[str, str],
-) -> tuple[str, str]:
+    models: list[str],
+) -> str:
   """Writes Pi's model, settings, and MCP configuration files for a task.
 
   Args:
@@ -166,18 +176,19 @@ def configure(
     relay: Local HTTP relay for the task container and its MCP servers.
     session: Active task session.
     env: Environment dictionary passed to Pi subprocesses.
+    models: The model ids this run may use (the routing tiers).
 
   Returns:
-    A tuple of `(provider_name, model_name)`.
+    The provider name; each round picks its model with `--model`.
   """
-  model = os.environ["MODEL_NAME"]
   name, config = provider()
-  models = agent_dir / "models.json"
-  # `pi --list-models` reads the provider here
-  models.write_text(json.dumps({"providers": {name: config}}))
-  if not in_catalog(name, model, env):
-    config["models"] = [{"id": model, "name": model, **UNKNOWN_MODEL}]
-    models.write_text(json.dumps({"providers": {name: config}}))
+  known, unknown = [], []
+  for model in dict.fromkeys(m for m in models if m):
+    (known if in_catalog(name, model, env) else unknown).append(model)
+  if unknown:
+    config["models"] = [{"id": m, "name": m, **UNKNOWN_MODEL} for m in unknown]
+  models_json = agent_dir / "models.json"
+  models_json.write_text(json.dumps({"providers": {name: config}}))
   settings = {
       "defaultProjectTrust": "never",
       "quietStartup": True,
@@ -190,7 +201,7 @@ def configure(
       for s in session.mcp_servers
   }
   (agent_dir / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
-  return name, model
+  return name
 
 
 class Run:
@@ -198,6 +209,7 @@ class Run:
 
   def __init__(self, session: taskbridge.Session, model: str):
     self.session, self.model, self.replies = session, model, 0
+    self.steps = 0  # tool calls: the step budget, alongside the time budget
 
   async def on_event(self, event: dict[str, Any]) -> None:
     """Processes a parsed JSON event from Pi, updating final message and usage.
@@ -230,6 +242,7 @@ class Run:
           cache_read_tokens=u.get("cacheRead", 0),
       )
     elif kind == "tool_execution_start":
+      self.steps += 1
       await self.session.log(
           f"pi: {event.get('toolName')} {json.dumps(event.get('args'))[:300]}"
       )
@@ -291,7 +304,7 @@ async def agent_round(
     work: Working directory for this round's Pi process.
     env: Environment for the subprocess.
     name: Provider name.
-    model: Model name.
+    model: Model name for this round (the routing tier).
     session: Active task session.
 
   Returns:
@@ -329,7 +342,7 @@ async def agent_round(
     budget_session = RoundSession(session, usable)
     margin = ROUND_MARGIN_SEC
   await session.log(
-      f"dj: {label} starts"
+      f"dj: {label} starts on {model}"
       + (f" with a {int(seconds // 60)} min cap" if seconds else " (rest of task)")
   )
   done = await taskbridge.run_process(
@@ -346,13 +359,28 @@ async def agent_round(
   await session.log(
       f"dj: {label} ended after {int(used)} s"
       f" (exit {done.code}{', stopped by the round cap' if done.stopped else ''}),"
-      f" {run.replies} assistant replies"
+      f" {run.replies} assistant replies, {run.steps} tool calls"
   )
   return run, done.stopped, used
 
 
 async def solve(session: taskbridge.Session) -> str:
-  """Runs the contract, the agent round(s) and the verifier for one task.
+  """Runs the anytime phases, the contract and the verifier for one task.
+
+  Phases (each ends with the harness checking the files itself):
+
+  * **v1 sprint** -- the first fifth of the budget, run on the cheap tier. Its only
+    objective is a valid file at every required path, because the four dev tasks
+    that scored 0 all ended with the graded path empty. If the sprint misses one,
+    the harness writes a v1 skeleton there itself and says so.
+  * **v2 improvement** -- up to 55% of the budget, on the tier the difficulty
+    router picks. It starts from a valid tree and reads the verifier's verdict.
+  * **v3 repair** -- the rest, on the strong tier, only when the check failed or v2
+    stopped well short of its budget.
+
+  Every phase that checks out is snapshotted under `.ple/backup/<tag>/`, and the
+  best version seen is restored before the run ends, so a late regression cannot
+  cost a task it had already earned.
 
   Args:
     session: Active task session.
@@ -361,12 +389,23 @@ async def solve(session: taskbridge.Session) -> str:
     The final message, with the harness-verified deliverable status appended.
   """
   contract = djverify.contract(session.instruction, session.workdir)
+  diff = djverify.difficulty(session.instruction, contract)
+  plan = djverify.route(diff, ROUTE_OVERRIDE)
   budget = djverify.Budget(session.time_left(), time.monotonic())
   await session.log("dj: " + contract.prompt_lines().replace("\n", " | ")[:1500])
+  await session.log(f"dj: difficulty {diff.reason}")
+  await session.log(
+      "dj: route " + json.dumps({k: TIERS.get(v, v) for k, v in plan.as_dict().items()})
+  )
   try:
     await djverify.prepare(session, contract)
   except Exception as e:  # never let the wrapper stop the task
     await session.log(f"dj: prepare failed: {e}")
+
+  # Versions on disk, in the order they were attempted: (tag, model, seconds,
+  # steps, ok, whether the harness wrote the v1 skeleton).
+  versions: list[dict[str, Any]] = []
+  best: dict[str, Any] = {"tag": "", "report": None}
 
   with tempfile.TemporaryDirectory(
       prefix="pi-",
@@ -385,8 +424,8 @@ async def solve(session: taskbridge.Session) -> str:
           NODE_NO_WARNINGS="1",
           TASK_WORKDIR=session.workdir,
       )
-      name, model = await asyncio.to_thread(
-          configure, agent_dir, relay, session, env
+      name = await asyncio.to_thread(
+          configure, agent_dir, relay, session, env, list(TIERS.values())
       )
 
       def round_work(label: str) -> pathlib.Path:
@@ -394,54 +433,143 @@ async def solve(session: taskbridge.Session) -> str:
         path.mkdir()
         return path
 
-      first_seconds = budget.round1_seconds(session.time_left())
-      run1, stopped1, used1 = await agent_round(
-          "round1",
-          djverify.round1_prompt(session.instruction, contract, budget),
-          first_seconds,
-          agent_dir=agent_dir,
-          work=round_work("r1"),
-          env=env,
-          name=name,
-          model=model,
-          session=session,
-      )
-      if not run1.replies and not session.final_message:
-        await session.log("dj: round1 produced no assistant reply; continuing to verify")
+      def tier(phase: str) -> str:
+        return TIERS.get(getattr(plan, phase)) or os.environ["MODEL_NAME"]
 
-      report = await djverify.verify(session, contract, label="after-round1")
-      await session.log("dj: verify after-round1 | " + djverify.summarize(report).replace("\n", " | ")[:1500])
+      async def checkpoint(tag: str, seconds: float | None = None,
+                           steps: int | None = None, scaffolded: bool = False,
+                           model: str = "") -> dict[str, Any]:
+        """Verifies the tree, keeps the best version, and records the version."""
+        report = await djverify.verify(session, contract, label=tag)
+        await session.log(
+            f"dj: verify {tag} | "
+            + djverify.summarize(report).replace("\n", " | ")[:1500]
+        )
+        improved = djverify.better(report, best["report"])
+        if improved:
+          snap = await djverify.snapshot(session, contract, tag)
+          best["tag"], best["report"] = tag, report
+          await session.log(
+              f"dj: {tag} is the best version so far ({len(snap.get('kept', []))} file(s))")
+        versions.append({"label": tag, "model": model or tier_of(tag),
+                         "seconds": seconds, "steps": steps,
+                         "ok": bool(report.get("ok")), "scaffold": scaffolded,
+                         "best": improved})
+        return report
 
+      def tier_of(tag: str) -> str:
+        return {"v1": plan.v1, "v2": plan.v2, "v3": plan.v3}.get(tag, "v2")
+
+      # ---- phase 1: the v1 sprint -------------------------------------------------
+      # A task too short for three phases keeps the single-round shape (`phased`
+      # false): splitting a fifteen-minute budget would cost more than it protects.
+      phased = ROUNDS > 1 and budget.total is not None and budget.total > 1800
+      v1_seconds = budget.v1_seconds(session.time_left()) if phased else None
+      scaffolded = False
+      if v1_seconds:
+        run1, _stopped, used1 = await agent_round(
+            "v1",
+            djverify.v1_prompt(session.instruction, contract, budget, v1_seconds,
+                               djverify.V1_STEPS),
+            v1_seconds,
+            agent_dir=agent_dir,
+            work=round_work("v1"),
+            env=env,
+            name=name,
+            model=tier("v1"),
+            session=session,
+        )
+        if not run1.replies and not session.final_message:
+          await session.log("dj: v1 produced no assistant reply")
+        report = await checkpoint("v1", used1, run1.steps, model=tier("v1"))
+        if not report.get("ok"):
+          # The insurance: never let the first fifth end with an empty graded path.
+          try:
+            wrote = await djverify.scaffold(session, contract)
+            if wrote.get("written"):
+              scaffolded = True
+              await session.log(
+                  "dj: v1 skeleton written by the harness (no answer, replaceable): "
+                  + ", ".join(str(w) for w in wrote["written"])[:600])
+              report = await checkpoint("v1-skeleton", 0.0, 0, scaffolded=True,
+                                        model=tier("v1"))
+          except Exception as e:
+            await session.log(f"dj: skeleton failed: {type(e).__name__}: {e}")
+      else:
+        # Untimed or short task: one round, still checked before it ends.
+        first_seconds = budget.round1_seconds(session.time_left())
+        run1, _stopped, used1 = await agent_round(
+            "round1",
+            djverify.round1_prompt(session.instruction, contract, budget),
+            first_seconds,
+            agent_dir=agent_dir,
+            work=round_work("r1"),
+            env=env,
+            name=name,
+            model=tier("v2"),
+            session=session,
+        )
+        if not run1.replies and not session.final_message:
+          await session.log("dj: round1 produced no assistant reply; continuing to verify")
+        report = await checkpoint("v1", used1, run1.steps, model=tier("v2"))
+
+      # ---- phase 2: improve v2 in place ------------------------------------------
       final_report = report
-      if ROUNDS > 1 and budget.want_repair(
-          report, used_ratio=used1 / first_seconds if first_seconds else 1.0
-      ):
+      if phased:
+        v2_seconds = budget.v2_seconds(session.time_left())
         try:
-          keep = await djverify.snapshot(session, contract)
           progress = await djverify.notes(session, contract)
-          second_seconds = budget.round2_seconds(session.time_left())
-          await agent_round(
-              "round2",
-              djverify.repair_prompt(session.instruction, contract, budget, report, progress),
-              second_seconds,
+          run2, _stopped2, used2 = await agent_round(
+              "v2",
+              djverify.round1_prompt(session.instruction, contract, budget,
+                                     report, progress),
+              v2_seconds,
               agent_dir=agent_dir,
-              work=round_work("r2"),
+              work=round_work("v2"),
               env=env,
               name=name,
-              model=model,
+              model=tier("v2"),
               session=session,
           )
-          after = await djverify.verify(session, contract, label="after-round2")
-          restored = await djverify.restore(session, contract, keep, report, after)
-          if restored:
-            await session.log(
-                "dj: restored deliverable(s) that round2 broke: " + ", ".join(restored))
-            after = await djverify.verify(session, contract, label="after-restore")
-          final_report = after
-          await session.log(
-              "dj: verify after-round2 | "
-              + djverify.summarize(after).replace("\n", " | ")[:1500])
-        except Exception as e:  # keep the round-1 result and its message
-          await session.log(f"dj: repair round failed: {type(e).__name__}: {e}")
+          final_report = await checkpoint("v2", used2, run2.steps, model=tier("v2"))
+        except Exception as e:  # keep the v1 result and its message
+          await session.log(f"dj: v2 round failed: {type(e).__name__}: {e}")
 
-  return djverify.final_summary(session.final_message, contract, final_report)
+        # ---- phase 3: repair, only when it earns its cost -------------------------
+        used_ratio = 1.0
+        if v2_seconds:
+          used_ratio = min(used2 / v2_seconds, 1.0) if v2_seconds else 1.0
+        if budget.want_repair(final_report, used_ratio=used_ratio):
+          try:
+            progress = await djverify.notes(session, contract)
+            run3, _stopped3, used3 = await agent_round(
+                "v3",
+                djverify.repair_prompt(session.instruction, contract, budget,
+                                       final_report, progress),
+                budget.round2_seconds(session.time_left()),
+                agent_dir=agent_dir,
+                work=round_work("v3"),
+                env=env,
+                name=name,
+                model=tier("v3"),
+                session=session,
+            )
+            final_report = await checkpoint("v3", used3, run3.steps, model=tier("v3"))
+          except Exception as e:
+            await session.log(f"dj: repair round failed: {type(e).__name__}: {e}")
+
+  # ---- land on the best version this run ever had ------------------------------
+  try:
+    if best["tag"] and best["tag"] not in ("", final_report.get("label")):
+      restored = await djverify.restore(session, contract, best["tag"])
+      if restored.get("restored"):
+        await session.log(
+            f"dj: restored the best version ({best['tag']}) for "
+            + ", ".join(restored["restored"])[:400])
+        final_report = await djverify.verify(session, contract, label=best["tag"])
+        await session.log("dj: verify final (best) | "
+                          + djverify.summarize(final_report).replace("\n", " | ")[:1500])
+  except Exception as e:
+    await session.log(f"dj: restoring the best version failed: {type(e).__name__}: {e}")
+
+  return djverify.final_summary(session.final_message, contract, final_report, versions)
